@@ -444,14 +444,14 @@ if ($action === 'add' || $action === 'edit') {
     $catData = ['credit' => $creditCats, 'debit' => $debitGroups];
     $debitGroupLabels = ['land_purchase' => 'Land Purchase', 'expense' => 'Expense', 'general' => 'General'];
 
-    // Debit categories already used on each project (the project's existing particulars).
+    // Categories already used on each project, split by credit/debit so both Type modes can show particulars.
     $excludedSlugList = $excludedSlugs;
     $particularsByProject = [];
     $ppStmt = $pdo->query(
-        "SELECT DISTINCT c.id, c.name, c.sort_order, t.project_id, c.slug
+        "SELECT DISTINCT c.id, c.name, c.sort_order, t.project_id, c.slug, t.txn_type
          FROM transactions t
          JOIN categories c ON c.id = t.category_id
-         WHERE t.project_id IS NOT NULL AND t.txn_type = 'debit'
+         WHERE t.project_id IS NOT NULL AND t.txn_type IN ('credit', 'debit')
          ORDER BY c.sort_order, c.name"
     );
     foreach ($ppStmt->fetchAll() as $pp) {
@@ -459,17 +459,17 @@ if ($action === 'add' || $action === 'edit') {
             continue;
         }
         $pid = (int) $pp['project_id'];
+        $side = $pp['txn_type'] === 'credit' ? 'credit' : 'debit';
         if (!isset($particularsByProject[$pid])) {
-            $particularsByProject[$pid] = [];
+            $particularsByProject[$pid] = ['credit' => [], 'debit' => []];
         }
         $cid = (int) $pp['id'];
-        // Deduplicate by category id (DISTINCT still repeats if joined oddly).
-        foreach ($particularsByProject[$pid] as $existing) {
+        foreach ($particularsByProject[$pid][$side] as $existing) {
             if ((int) $existing['id'] === $cid) {
                 continue 2;
             }
         }
-        $particularsByProject[$pid][] = ['id' => $cid, 'name' => $pp['name']];
+        $particularsByProject[$pid][$side][] = ['id' => $cid, 'name' => $pp['name']];
     }
 
     $selectedType = 'credit';
@@ -539,7 +539,7 @@ if ($action === 'add' || $action === 'edit') {
           <p class="muted" style="font-size:0.78rem;margin:0.35rem 0 0">Optional. Leave blank to save as “Other”. On a project debit, this becomes a particular for that project’s list next time.</p>
         </div>
         <p class="full muted" id="project_particular_hint" style="font-size:0.78rem;margin:-0.35rem 0 0;display:none">
-          Project particulars listed above are categories already used on this project.
+          Project particulars listed above are categories already used on this project for the selected type (credit or debit).
         </p>
         <div class="full">
           <label>Name (who is being paid / who this is from)</label>
@@ -677,7 +677,27 @@ if ($action === 'add' || $action === 'edit') {
 
         function syncParticularHint(hasParticulars) {
           if (!particularHintEl) return;
-          particularHintEl.style.display = (typeEl.value === 'debit' && currentProjectId() && hasParticulars) ? '' : 'none';
+          particularHintEl.style.display = (currentProjectId() && hasParticulars) ? '' : 'none';
+        }
+
+        function projectParticularsForType() {
+          var pid = currentProjectId();
+          if (!pid) return [];
+          var pack = PROJECT_PARTICULARS[pid] || {};
+          var side = typeEl.value === 'credit' ? 'credit' : 'debit';
+          return pack[side] || [];
+        }
+
+        function appendProjectParticulars(selectId, state) {
+          var projectItems = projectParticularsForType();
+          if (!projectItems.length) return false;
+          var projectGroup = document.createElement('optgroup');
+          projectGroup.label = 'Project particulars';
+          projectItems.forEach(function (opt) {
+            addOption(projectGroup, opt, selectId, state);
+          });
+          categoryEl.appendChild(projectGroup);
+          return true;
         }
 
         function populateCategories(selectId) {
@@ -688,23 +708,12 @@ if ($action === 'add' || $action === 'edit') {
           categoryEl.appendChild(placeholder);
 
           var state = { matched: false };
-          var hasParticulars = false;
+          var hasParticulars = appendProjectParticulars(selectId, state);
           if (typeEl.value === 'credit') {
             (CATEGORY_DATA.credit || []).forEach(function (opt) {
               addOption(categoryEl, opt, selectId, state);
             });
           } else {
-            var pid = currentProjectId();
-            var projectItems = pid ? (PROJECT_PARTICULARS[pid] || []) : [];
-            hasParticulars = projectItems.length > 0;
-            if (hasParticulars) {
-              var projectGroup = document.createElement('optgroup');
-              projectGroup.label = 'Project particulars';
-              projectItems.forEach(function (opt) {
-                addOption(projectGroup, opt, selectId, state);
-              });
-              categoryEl.appendChild(projectGroup);
-            }
             Object.keys(CATEGORY_DATA.debit || {}).forEach(function (key) {
               var items = CATEGORY_DATA.debit[key] || [];
               if (!items.length) return;
