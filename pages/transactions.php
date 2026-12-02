@@ -534,8 +534,9 @@ if ($action === 'add' || $action === 'edit') {
           <select name="category_id" id="txn_category_id"></select>
         </div>
         <div class="full" id="other_name_group" style="display:none">
-          <label>Other name (optional)</label>
-          <input type="text" name="other_name" id="other_name" value="" disabled>
+          <label for="other_name" id="other_name_label">Particular (optional)</label>
+          <input type="text" name="other_name" id="other_name" value="" disabled maxlength="120" placeholder="e.g. Compound wall, Borewell, Gate work">
+          <p class="muted" style="font-size:0.78rem;margin:0.35rem 0 0">Optional. Leave blank to save as “Other”. On a project debit, this becomes a particular for that project’s list next time.</p>
         </div>
         <p class="full muted" id="project_particular_hint" style="font-size:0.78rem;margin:-0.35rem 0 0;display:none">
           Project particulars listed above are categories already used on this project.
@@ -736,6 +737,12 @@ if ($action === 'add' || $action === 'edit') {
           var isOther = categoryEl.value === '0';
           otherGroupEl.style.display = isOther ? '' : 'none';
           otherInputEl.disabled = !isOther;
+          if (!isOther) {
+            otherInputEl.value = '';
+          } else {
+            // Unlock and focus so the optional particular can be typed right away.
+            setTimeout(function () { otherInputEl.focus(); }, 0);
+          }
         }
 
         typeEl.addEventListener('change', function () { populateCategories(null); });
