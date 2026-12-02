@@ -277,15 +277,17 @@ function render_investment_companies(array $companies, array $attachmentsByTxn, 
                         <th>Type</th>
                         <th>Note</th>
                         <th class="num">Amount</th>
+                        <th class="actions">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       <?php foreach ($co['rows'] as $row):
                         $detailId = 'inv-detail-' . (int) $row['id'];
                         $atts = $attachmentsByTxn[(int) $row['id']] ?? [];
+                        $editHref = base_url('pages/investments.php?action=edit&id=' . (int) $row['id']);
                       ?>
                         <tr class="row-clickable" data-row-toggle="<?= e($detailId) ?>">
-                          <td class="select-col"><input type="checkbox" class="bulk-checkbox" name="txn_ids[]" value="<?= (int) $row['id'] ?>"></td>
+                          <td class="select-col"><input type="checkbox" class="bulk-checkbox" name="txn_ids[]" value="<?= (int) $row['id'] ?>" form="investmentsExportForm"></td>
                           <td><span class="row-caret">▸</span><?= e(format_date($row['txn_date'])) ?></td>
                           <td><?= e($row['investor_name'] ?? '—') ?></td>
                           <td><?= e($row['project_name'] ?? '—') ?></td>
@@ -295,9 +297,22 @@ function render_investment_companies(array $companies, array $attachmentsByTxn, 
                           <td class="num <?= $row['txn_type'] === 'credit' ? 'text-success' : 'text-danger' ?>">
                             <?= $row['txn_type'] === 'credit' ? '+' : '−' ?><?= money($row['amount']) ?>
                           </td>
+                          <td class="actions">
+                            <a class="btn btn-outline btn-sm" href="<?= e($editHref) ?>">Edit</a>
+                            <?php if (can_delete()): ?>
+                              <button
+                                class="btn btn-danger btn-sm"
+                                type="submit"
+                                form="investmentDeleteForm"
+                                name="id"
+                                value="<?= (int) $row['id'] ?>"
+                                data-confirm="Delete this investment entry? This cannot be undone."
+                              >Delete</button>
+                            <?php endif; ?>
+                          </td>
                         </tr>
                         <tr class="row-detail" id="<?= e($detailId) ?>" hidden>
-                          <td colspan="8">
+                          <td colspan="9">
                             <table class="detail-table">
                               <tbody>
                                 <tr>
@@ -342,7 +357,17 @@ function render_investment_companies(array $companies, array $attachmentsByTxn, 
                               </div>
                             <?php endif; ?>
                             <div class="form-actions" style="margin-top:0.9rem">
-                              <a class="btn btn-outline btn-sm" href="<?= e(base_url('pages/investments.php?action=edit&id=' . $row['id'])) ?>">Edit entry</a>
+                              <a class="btn btn-outline btn-sm" href="<?= e($editHref) ?>">Edit entry</a>
+                              <?php if (can_delete()): ?>
+                                <button
+                                  class="btn btn-danger btn-sm"
+                                  type="submit"
+                                  form="investmentDeleteForm"
+                                  name="id"
+                                  value="<?= (int) $row['id'] ?>"
+                                  data-confirm="Delete this investment entry? This cannot be undone."
+                                >Delete entry</button>
+                              <?php endif; ?>
                             </div>
                           </td>
                         </tr>
@@ -533,6 +558,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && post('action', '') === 'save_invest
         flash('success', ['invest' => 'Investment entry added.', 'principal' => 'Paid investment recorded.', 'interest' => 'Paid interest recorded.'][$mode]);
     }
     redirect('pages/investments.php');
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && post('action', '') === 'delete') {
+    verify_csrf();
+    if (!can_delete()) {
+        flash('error', 'Only admins can delete investment entries.');
+        redirect(list_posted_return_url('investments.php'));
+    }
+    $delId = (int) post('id', 0);
+    $entry = investment_entry_by_id($pdo, $delId);
+    if (!$entry) {
+        flash('error', 'Investment entry not found.');
+        redirect(list_posted_return_url('investments.php'));
+    }
+    $atts = $pdo->prepare('SELECT stored_name FROM attachments WHERE transaction_id = ?');
+    $atts->execute([$delId]);
+    foreach ($atts->fetchAll() as $att) {
+        $path = uploads_dir() . '/' . $att['stored_name'];
+        if (is_file($path)) {
+            @unlink($path);
+        }
+    }
+    $pdo->prepare('DELETE FROM attachments WHERE transaction_id = ?')->execute([$delId]);
+    $pdo->prepare('DELETE FROM transactions WHERE id = ?')->execute([$delId]);
+    $modeLabel = ['invest' => 'investment', 'principal' => 'paid investment', 'interest' => 'paid interest'][
+        investment_mode_for_entry((string) $entry['category_slug'], (string) $entry['txn_type'])
+    ];
+    audit_log(
+        $pdo,
+        'delete',
+        'transaction',
+        $delId,
+        'Deleted ' . $modeLabel . ' #' . $delId . ' (' . money((float) $entry['amount']) . ')'
+    );
+    flash('success', 'Investment entry deleted.');
+    redirect(list_posted_return_url('investments.php'));
 }
 
 if ($action === 'add' || $action === 'edit') {
@@ -1053,6 +1114,13 @@ require __DIR__ . '/../includes/header.php';
     <div class="empty"><strong><?= $q !== '' ? 'No matches' : 'No investments yet' ?></strong><p><?= $q !== '' ? 'No entries match “' . e($q) . '” with the current filters.' : 'Add an investment, then record any paid investment or paid interest against it.' ?></p></div>
   </div>
 <?php else: ?>
+  <?php if (can_delete()): ?>
+  <form id="investmentDeleteForm" method="post" action="<?= e(base_url(list_return_url('investments.php', [], ''))) ?>" class="no-print">
+    <?= csrf_field() ?>
+    <?= list_return_hidden('investments.php', 'list') ?>
+    <input type="hidden" name="action" value="delete">
+  </form>
+  <?php endif; ?>
   <form id="investmentsExportForm" class="bulk-export-form" method="post" action="<?= e(base_url('pages/investments.php' . ($filterCompany || $filterFrom || $filterTo || $q !== '' ? '?' . http_build_query(['company_id' => $filterCompany ?: null, 'from' => $filterFrom ?: null, 'to' => $filterTo ?: null, 'q' => $q ?: null]) : ''))) ?>">
     <?= csrf_field() ?>
     <div class="export-toolbar no-print">
