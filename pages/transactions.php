@@ -269,7 +269,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($slug === '') {
                     $slug = 'other';
                 }
-                $otherSection = $txnType === 'credit' ? 'credit' : 'general';
+                // Debit "Other" goes under expense so it appears in the Expense group and project/expense totals.
+                $otherSection = $txnType === 'credit' ? 'credit' : 'expense';
                 $catChk = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? LIMIT 1');
                 $catChk->execute([$otherSection, $slug]);
                 $existingId = (int) ($catChk->fetchColumn() ?: 0);
@@ -403,24 +404,28 @@ if ($action === 'add' || $action === 'edit') {
 
     // Categories for the Type (Credit/Debit) -> Category picker. Debit categories are grouped by
     // their original section (Land Purchase / Expense / General) via <optgroup> so nothing is hidden.
-    // Booking/Booking Refund and Investment-related slugs are excluded — recorded exclusively via
-    // their own dedicated pages (Bookings, Investments) so investor/customer info stays attached.
+    // Dedicated-page slugs (Bookings, Investments, Deposits, Assets, Transfers) stay off this list
+    // so those flows keep investor/customer/asset records attached.
     $creditCats = [];
     $debitGroups = ['land_purchase' => [], 'expense' => [], 'general' => []];
     $catGroupStmt = $pdo->query(
         "SELECT id, name, section, slug FROM categories
-         WHERE section IN ('credit','land_purchase','expense')
-            OR (section = 'general' AND slug IN ('investment_withdrawal','daily_debit','monthly_debit','partner_capital_withdrawal','partner_advance_return'))
-         ORDER BY FIELD(section,'credit','land_purchase','expense','general'), sort_order"
+         WHERE section IN ('credit','land_purchase','expense','general')
+         ORDER BY FIELD(section,'credit','land_purchase','expense','general'), sort_order, name"
     );
-    $excludedSlugs = ['booking', 'booking_refund', 'investment', 'daily_credit', 'monthly_credit', 'investment_withdrawal', 'daily_debit', 'monthly_debit'];
+    $excludedSlugs = [
+        'booking', 'booking_refund',
+        'investment', 'daily_credit', 'monthly_credit',
+        'investment_withdrawal', 'daily_debit', 'monthly_debit', 'investment_interest_paid',
+        'deposit', 'asset_purchase', 'bank_transfer',
+    ];
     foreach ($catGroupStmt->fetchAll() as $c) {
         if (in_array($c['slug'], $excludedSlugs, true)) {
             continue;
         }
         if ($c['section'] === 'credit') {
             $creditCats[] = ['id' => (int) $c['id'], 'name' => $c['name']];
-        } else {
+        } elseif (isset($debitGroups[$c['section']])) {
             $debitGroups[$c['section']][] = ['id' => (int) $c['id'], 'name' => $c['name']];
         }
     }

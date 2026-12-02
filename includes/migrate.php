@@ -354,6 +354,28 @@ function ensure_v2_schema(PDO $pdo): void
         $pdo->exec("INSERT INTO categories (section, name, slug, sort_order) VALUES ('expense', 'Loan Repayment', 'loan_repayment', 75)");
     }
 
+    // Project-related land purchase + expense categories for the Transactions Category picker.
+    foreach ([
+        ['land_purchase', 'Registration Fees', 'registration_fees', 50],
+        ['land_purchase', 'Legal / Advocate Fees', 'legal_fees', 60],
+        ['land_purchase', 'Measurement / Survey', 'measurement_survey', 70],
+        ['expense', 'Architect / Consultant Fees', 'architect_consultant', 80],
+        ['expense', 'Site Development', 'site_development', 90],
+        ['expense', 'Transport / Carting', 'transport_carting', 100],
+        ['expense', 'Marketing / Advertising', 'marketing_advertising', 110],
+        ['expense', 'Government Approvals', 'government_approvals', 120],
+        ['expense', 'Security Charges', 'security_charges', 130],
+        ['expense', 'Equipment Hire', 'equipment_hire', 140],
+        ['expense', 'Repair & Maintenance', 'repair_maintenance', 150],
+    ] as [$catSection, $catName, $catSlug, $catSort]) {
+        $chkCat = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? LIMIT 1');
+        $chkCat->execute([$catSection, $catSlug]);
+        if (!$chkCat->fetchColumn()) {
+            $ins = $pdo->prepare('INSERT INTO categories (section, name, slug, sort_order) VALUES (?,?,?,?)');
+            $ins->execute([$catSection, $catName, $catSlug, $catSort]);
+        }
+    }
+
     try {
         $pdo->query('SELECT 1 FROM loan_repayments LIMIT 1');
     } catch (Throwable $e) {
