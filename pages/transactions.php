@@ -264,40 +264,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($otherName === '') {
                     $otherName = 'Other';
                 }
-                if ($txnType === 'debit' && $projectId) {
-                    // Debit + project: Other becomes a project particular for that project.
-                    $created = create_project_particular($pdo, (int) $projectId, $otherName);
-                    if (empty($created['ok'])) {
-                        flash('error', $created['error'] ?? 'Could not create project particular.');
-                        redirect($editId
-                            ? 'pages/transactions.php?action=edit&id=' . $editId
-                            : 'pages/transactions.php?action=add');
-                    }
-                    $categoryId = (int) $created['id'];
-                    $catRow = ['section' => 'expense', 'slug' => '', 'project_id' => (int) $projectId];
+                $slug = strtolower(preg_replace('/[^a-z0-9]+/i', '-', $otherName));
+                $slug = trim($slug, '-');
+                if ($slug === '') {
+                    $slug = 'other';
+                }
+                // Debit "Other" goes under expense so it appears in the Expense group and project/expense totals.
+                $otherSection = $txnType === 'credit' ? 'credit' : 'expense';
+                $catChk = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? LIMIT 1');
+                $catChk->execute([$otherSection, $slug]);
+                $existingId = (int) ($catChk->fetchColumn() ?: 0);
+                if ($existingId > 0) {
+                    $categoryId = $existingId;
                 } else {
-                    $slug = strtolower(preg_replace('/[^a-z0-9]+/i', '-', $otherName));
-                    $slug = trim($slug, '-');
-                    if ($slug === '') {
-                        $slug = 'other';
-                    }
-                    // Debit "Other" without a project goes under global expense.
-                    $otherSection = $txnType === 'credit' ? 'credit' : 'expense';
-                    $catChk = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? AND project_id IS NULL LIMIT 1');
-                    $catChk->execute([$otherSection, $slug]);
-                    $existingId = (int) ($catChk->fetchColumn() ?: 0);
-                    if ($existingId > 0) {
-                        $categoryId = $existingId;
-                    } else {
-                        $catIns = $pdo->prepare('INSERT INTO categories (section, project_id, name, slug, sort_order) VALUES (?,NULL,?,?,?)');
-                        $catIns->execute([$otherSection, $otherName, $slug, 999]);
-                        $categoryId = (int) $pdo->lastInsertId();
-                    }
+                    $catIns = $pdo->prepare('INSERT INTO categories (section, name, slug, sort_order) VALUES (?,?,?,?)');
+                    $catIns->execute([$otherSection, $otherName, $slug, 999]);
+                    $categoryId = (int) $pdo->lastInsertId();
                 }
                 // "Other" categories are not partner-bound.
                 $partnerId = null;
             } else {
-                $cat = $pdo->prepare('SELECT section, slug, project_id FROM categories WHERE id = ?');
+                $cat = $pdo->prepare('SELECT section, slug FROM categories WHERE id = ?');
                 $cat->execute([$categoryId]);
                 $catRow = $cat->fetch();
                 if (!$catRow) {
@@ -305,15 +292,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     redirect('pages/transactions.php?action=add');
                 }
                 $txnType = $catRow['section'] === 'credit' ? 'credit' : 'debit';
-                $catProjectId = $catRow['project_id'] !== null ? (int) $catRow['project_id'] : null;
-                if ($catProjectId) {
-                    if (!$projectId || (int) $projectId !== $catProjectId) {
-                        flash('error', 'That project particular belongs to another project. Select the matching project.');
-                        redirect($editId
-                            ? 'pages/transactions.php?action=edit&id=' . $editId
-                            : 'pages/transactions.php?action=add');
-                    }
-                }
             }
 
         if (!$companyId || !$categoryId || $amount <= 0) {
@@ -441,7 +419,6 @@ if ($action === 'add' || $action === 'edit') {
     $catGroupStmt = $pdo->query(
         "SELECT id, name, section, slug FROM categories
          WHERE section IN ('credit','land_purchase','expense','general')
-           AND project_id IS NULL
          ORDER BY FIELD(section,'credit','land_purchase','expense','general'), sort_order, name"
     );
     $excludedSlugs = [
@@ -467,18 +444,32 @@ if ($action === 'add' || $action === 'edit') {
     $catData = ['credit' => $creditCats, 'debit' => $debitGroups];
     $debitGroupLabels = ['land_purchase' => 'Land Purchase', 'expense' => 'Expense', 'general' => 'General'];
 
-    // Project-only debit particulars, keyed by project id for the category picker.
+    // Debit categories already used on each project (the project's existing particulars).
+    $excludedSlugList = $excludedSlugs;
     $particularsByProject = [];
-    foreach ($pdo->query(
-        "SELECT id, name, project_id FROM categories
-         WHERE project_id IS NOT NULL AND section = 'expense'
-         ORDER BY sort_order, name"
-    ) as $pp) {
+    $ppStmt = $pdo->query(
+        "SELECT DISTINCT c.id, c.name, c.sort_order, t.project_id, c.slug
+         FROM transactions t
+         JOIN categories c ON c.id = t.category_id
+         WHERE t.project_id IS NOT NULL AND t.txn_type = 'debit'
+         ORDER BY c.sort_order, c.name"
+    );
+    foreach ($ppStmt->fetchAll() as $pp) {
+        if (in_array($pp['slug'], $excludedSlugList, true)) {
+            continue;
+        }
         $pid = (int) $pp['project_id'];
         if (!isset($particularsByProject[$pid])) {
             $particularsByProject[$pid] = [];
         }
-        $particularsByProject[$pid][] = ['id' => (int) $pp['id'], 'name' => $pp['name']];
+        $cid = (int) $pp['id'];
+        // Deduplicate by category id (DISTINCT still repeats if joined oddly).
+        foreach ($particularsByProject[$pid] as $existing) {
+            if ((int) $existing['id'] === $cid) {
+                continue 2;
+            }
+        }
+        $particularsByProject[$pid][] = ['id' => $cid, 'name' => $pp['name']];
     }
 
     $selectedType = 'credit';
@@ -546,15 +537,9 @@ if ($action === 'add' || $action === 'edit') {
           <label>Other name (optional)</label>
           <input type="text" name="other_name" id="other_name" value="" disabled>
         </div>
-        <div class="full" id="project_particular_group" style="display:none">
-          <label for="new_particular_name">Add project particular</label>
-          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center">
-            <input type="text" id="new_particular_name" maxlength="120" placeholder="e.g. Compound wall, Borewell, Gate work" style="flex:1;min-width:12rem">
-            <button type="button" class="btn btn-outline" id="add_particular_btn">Add</button>
-          </div>
-          <p class="muted" style="font-size:0.78rem;margin:0.35rem 0 0">Saved only for the selected project. Shows under <strong>Project particulars</strong> in the category list above.</p>
-          <div id="particular_error" style="display:none;color:var(--danger,#dc2626);font-size:0.85rem;font-weight:600;margin-top:0.35rem"></div>
-        </div>
+        <p class="full muted" id="project_particular_hint" style="font-size:0.78rem;margin:-0.35rem 0 0;display:none">
+          Project particulars listed above are categories already used on this project.
+        </p>
         <div class="full">
           <label>Name (who is being paid / who this is from)</label>
           <input type="text" name="payee_name" value="<?= e($txn['payee_name'] ?? '') ?>">
@@ -655,17 +640,13 @@ if ($action === 'add' || $action === 'edit') {
         var DEBIT_GROUP_LABELS = <?= json_encode($debitGroupLabels) ?>;
         var PARTNER_CATEGORY_IDS = <?= json_encode($partnerCategoryIds) ?>;
         var PROJECT_PARTICULARS = <?= json_encode((object) $particularsByProject) ?>;
-        var particularsUrl = <?= json_encode(base_url('api/project-particulars.php')) ?>;
         var preselectId = <?= (int) $selectedCategory ?>;
         var typeEl = document.getElementById('txn_type_select');
         var categoryEl = document.getElementById('txn_category_id');
         var projectEl = document.getElementById('project_id');
         var otherGroupEl = document.getElementById('other_name_group');
         var otherInputEl = document.getElementById('other_name');
-        var particularGroupEl = document.getElementById('project_particular_group');
-        var particularNameEl = document.getElementById('new_particular_name');
-        var particularBtn = document.getElementById('add_particular_btn');
-        var particularErrorEl = document.getElementById('particular_error');
+        var particularHintEl = document.getElementById('project_particular_hint');
         var partnerEl = document.getElementById('partner_id');
         var partnerHint = document.getElementById('partner_hint');
         var partnerLabel = document.getElementById('partner_label');
@@ -693,10 +674,9 @@ if ($action === 'add' || $action === 'edit') {
           if (partnerLabel) partnerLabel.textContent = needsPartner ? 'Partner (required)' : 'Partner (optional)';
         }
 
-        function syncParticularUi() {
-          var show = typeEl.value === 'debit' && !!currentProjectId();
-          if (particularGroupEl) particularGroupEl.style.display = show ? '' : 'none';
-          if (!show && particularErrorEl) particularErrorEl.style.display = 'none';
+        function syncParticularHint(hasParticulars) {
+          if (!particularHintEl) return;
+          particularHintEl.style.display = (typeEl.value === 'debit' && currentProjectId() && hasParticulars) ? '' : 'none';
         }
 
         function populateCategories(selectId) {
@@ -707,6 +687,7 @@ if ($action === 'add' || $action === 'edit') {
           categoryEl.appendChild(placeholder);
 
           var state = { matched: false };
+          var hasParticulars = false;
           if (typeEl.value === 'credit') {
             (CATEGORY_DATA.credit || []).forEach(function (opt) {
               addOption(categoryEl, opt, selectId, state);
@@ -714,7 +695,8 @@ if ($action === 'add' || $action === 'edit') {
           } else {
             var pid = currentProjectId();
             var projectItems = pid ? (PROJECT_PARTICULARS[pid] || []) : [];
-            if (projectItems.length) {
+            hasParticulars = projectItems.length > 0;
+            if (hasParticulars) {
               var projectGroup = document.createElement('optgroup');
               projectGroup.label = 'Project particulars';
               projectItems.forEach(function (opt) {
@@ -736,9 +718,7 @@ if ($action === 'add' || $action === 'edit') {
           // Custom "Other" category.
           var otherOpt = document.createElement('option');
           otherOpt.value = '0';
-          otherOpt.textContent = (typeEl.value === 'debit' && currentProjectId())
-            ? 'Other (new project particular)'
-            : 'Other (custom)';
+          otherOpt.textContent = 'Other (custom)';
           if (selectId && Number(selectId) === 0) {
             otherOpt.selected = true;
             state.matched = true;
@@ -747,7 +727,7 @@ if ($action === 'add' || $action === 'edit') {
           if (!state.matched) placeholder.selected = true;
 
           syncOther();
-          syncParticularUi();
+          syncParticularHint(hasParticulars);
           syncPartnerRequirement();
         }
 
@@ -756,66 +736,6 @@ if ($action === 'add' || $action === 'edit') {
           var isOther = categoryEl.value === '0';
           otherGroupEl.style.display = isOther ? '' : 'none';
           otherInputEl.disabled = !isOther;
-          if (isOther && typeEl.value === 'debit' && currentProjectId()) {
-            var label = otherGroupEl.querySelector('label');
-            if (label) label.textContent = 'New project particular name';
-          } else {
-            var label2 = otherGroupEl.querySelector('label');
-            if (label2) label2.textContent = 'Other name (optional)';
-          }
-        }
-
-        function addProjectParticular() {
-          if (!particularNameEl || !particularBtn) return;
-          var pid = currentProjectId();
-          var name = particularNameEl.value.trim().replace(/\s+/g, ' ');
-          if (particularErrorEl) {
-            particularErrorEl.style.display = 'none';
-            particularErrorEl.textContent = '';
-          }
-          if (!pid) {
-            if (particularErrorEl) {
-              particularErrorEl.textContent = 'Select a project first.';
-              particularErrorEl.style.display = '';
-            }
-            return;
-          }
-          if (!name) {
-            if (particularErrorEl) {
-              particularErrorEl.textContent = 'Enter a particular name.';
-              particularErrorEl.style.display = '';
-            }
-            particularNameEl.focus();
-            return;
-          }
-          particularBtn.disabled = true;
-          fetch(particularsUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            body: JSON.stringify({ project_id: Number(pid), name: name })
-          })
-            .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
-            .then(function (result) {
-              particularBtn.disabled = false;
-              if (!result.ok) {
-                if (particularErrorEl) {
-                  particularErrorEl.textContent = (result.data && result.data.error) || 'Could not add particular.';
-                  particularErrorEl.style.display = '';
-                }
-                return;
-              }
-              var list = PROJECT_PARTICULARS[pid] || (PROJECT_PARTICULARS[pid] = []);
-              list.push({ id: Number(result.data.id), name: result.data.name });
-              particularNameEl.value = '';
-              populateCategories(Number(result.data.id));
-            })
-            .catch(function () {
-              particularBtn.disabled = false;
-              if (particularErrorEl) {
-                particularErrorEl.textContent = 'Could not add particular. Try again.';
-                particularErrorEl.style.display = '';
-              }
-            });
         }
 
         typeEl.addEventListener('change', function () { populateCategories(null); });
@@ -824,17 +744,7 @@ if ($action === 'add' || $action === 'edit') {
         }
         populateCategories(preselectId);
         categoryEl.addEventListener('change', function () { syncOther(); syncPartnerRequirement(); });
-        if (particularBtn) particularBtn.addEventListener('click', addProjectParticular);
-        if (particularNameEl) {
-          particularNameEl.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              addProjectParticular();
-            }
-          });
-        }
         syncOther();
-        syncParticularUi();
         syncPartnerRequirement();
 
         // Add bank account modal

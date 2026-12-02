@@ -557,13 +557,6 @@ function partner_options(PDO $pdo, ?int $companyId = null, ?int $selected = null
 
 function category_id_by_slug(PDO $pdo, string $section, string $slug): ?int
 {
-    // Prefer global categories (project_id IS NULL) so system slugs never resolve to a project particular.
-    $stmt = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? AND project_id IS NULL LIMIT 1');
-    $stmt->execute([$section, $slug]);
-    $id = $stmt->fetchColumn();
-    if ($id) {
-        return (int) $id;
-    }
     $stmt = $pdo->prepare('SELECT id FROM categories WHERE section = ? AND slug = ? LIMIT 1');
     $stmt->execute([$section, $slug]);
     $id = $stmt->fetchColumn();
@@ -617,9 +610,8 @@ function create_category(PDO $pdo, string $section, string $name): array
     }
 
     // Duplicate = same name (any case), or a name that normalises to the same thing ("Office-Expenses" vs "Office Expenses").
-    // Only global categories (project_id IS NULL) — project particulars live separately.
     $slugBase = category_slug_from_name($name);
-    $existing = $pdo->prepare('SELECT name FROM categories WHERE section = ? AND project_id IS NULL');
+    $existing = $pdo->prepare('SELECT name FROM categories WHERE section = ?');
     $existing->execute([$section]);
     foreach ($existing->fetchAll(PDO::FETCH_COLUMN) as $existingName) {
         $sameName = mb_strtolower((string) $existingName) === mb_strtolower($name);
@@ -642,12 +634,12 @@ function create_category(PDO $pdo, string $section, string $name): array
     }
 
     // New categories go to the end of their section (ignoring the 999 used by ad-hoc "Other" rows).
-    $maxSort = $pdo->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE section = ? AND project_id IS NULL AND sort_order < 900');
+    $maxSort = $pdo->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE section = ? AND sort_order < 900');
     $maxSort->execute([$section]);
     $sortOrder = min(890, (int) $maxSort->fetchColumn() + 10);
 
     try {
-        $ins = $pdo->prepare('INSERT INTO categories (section, project_id, name, slug, sort_order) VALUES (?,NULL,?,?,?)');
+        $ins = $pdo->prepare('INSERT INTO categories (section, name, slug, sort_order) VALUES (?,?,?,?)');
         $ins->execute([$section, $name, $slug, $sortOrder]);
     } catch (PDOException $e) {
         // Two people adding the same category at once: the unique (section, slug) key catches it.
@@ -657,71 +649,6 @@ function create_category(PDO $pdo, string $section, string $name): array
         throw $e;
     }
     return ['ok' => true, 'id' => (int) $pdo->lastInsertId(), 'name' => $name, 'section' => $section];
-}
-
-/**
- * Creates a debit particular that belongs to one project only (expense section).
- * Shown in the Transactions category list when that project is selected + Type is Debit,
- * and rolled into the project's expense ledger.
- *
- * @return array{ok:bool, error?:string, id?:int, name?:string, project_id?:int}
- */
-function create_project_particular(PDO $pdo, int $projectId, string $name): array
-{
-    if ($projectId <= 0) {
-        return ['ok' => false, 'error' => 'Select a project first.'];
-    }
-    $proj = $pdo->prepare('SELECT id FROM projects WHERE id = ? LIMIT 1');
-    $proj->execute([$projectId]);
-    if (!$proj->fetchColumn()) {
-        return ['ok' => false, 'error' => 'Project not found.'];
-    }
-
-    $name = trim((string) (preg_replace('/\s+/u', ' ', $name) ?? $name));
-    if ($name === '') {
-        return ['ok' => false, 'error' => 'Particular name is required.'];
-    }
-    if (mb_strlen($name) > 120) {
-        return ['ok' => false, 'error' => 'Particular name must be 120 characters or fewer.'];
-    }
-
-    $slugBase = category_slug_from_name($name);
-    $existing = $pdo->prepare('SELECT name FROM categories WHERE project_id = ? AND section = \'expense\'');
-    $existing->execute([$projectId]);
-    foreach ($existing->fetchAll(PDO::FETCH_COLUMN) as $existingName) {
-        $sameName = mb_strtolower((string) $existingName) === mb_strtolower($name);
-        $sameShape = $slugBase !== 'category' && category_slug_from_name((string) $existingName) === $slugBase;
-        if ($sameName || $sameShape) {
-            return ['ok' => false, 'error' => '“' . $existingName . '” already exists for this project.'];
-        }
-    }
-
-    // Slug stays unique under (section, slug) by prefixing the project id.
-    $prefixed = 'pp' . $projectId . '_' . $slugBase;
-    $slugTaken = $pdo->prepare('SELECT 1 FROM categories WHERE section = \'expense\' AND slug = ? LIMIT 1');
-    $slug = substr($prefixed, 0, 80);
-    for ($n = 2; $n < 100; $n++) {
-        $slugTaken->execute([$slug]);
-        if (!in_array($slug, RESERVED_CATEGORY_SLUGS, true) && !$slugTaken->fetchColumn()) {
-            break;
-        }
-        $slug = substr($prefixed, 0, 70) . '_' . $n;
-    }
-
-    $maxSort = $pdo->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE project_id = ? AND sort_order < 900');
-    $maxSort->execute([$projectId]);
-    $sortOrder = min(890, (int) $maxSort->fetchColumn() + 10);
-
-    try {
-        $ins = $pdo->prepare('INSERT INTO categories (section, project_id, name, slug, sort_order) VALUES (\'expense\',?,?,?,?)');
-        $ins->execute([$projectId, $name, $slug, $sortOrder]);
-    } catch (PDOException $e) {
-        if ((string) $e->getCode() === '23000') {
-            return ['ok' => false, 'error' => '“' . $name . '” was just added by someone else. Try again.'];
-        }
-        throw $e;
-    }
-    return ['ok' => true, 'id' => (int) $pdo->lastInsertId(), 'name' => $name, 'project_id' => $projectId];
 }
 
 function create_transaction(
@@ -1610,11 +1537,10 @@ function section_breakdown(PDO $pdo, int $projectId, string $section): array
          FROM categories c
          LEFT JOIN transactions t ON t.category_id = c.id AND t.project_id = ?
          WHERE c.section = ?
-           AND (c.project_id IS NULL OR c.project_id = ?)
          GROUP BY c.id, c.name, c.slug, c.sort_order
-         ORDER BY c.project_id IS NULL ASC, c.sort_order, c.name'
+         ORDER BY c.sort_order'
     );
-    $stmt->execute([$projectId, $section, $projectId]);
+    $stmt->execute([$projectId, $section]);
     return $stmt->fetchAll();
 }
 
