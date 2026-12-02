@@ -159,7 +159,7 @@ $pageActions = report_export_buttons()
 
 // Existing categories per type, shown in the modal so duplicates are obvious before saving.
 $catByType = ['expense' => [], 'land_purchase' => []];
-foreach ($pdo->query("SELECT name, section FROM categories WHERE section IN ('expense','land_purchase') ORDER BY sort_order, name") as $c) {
+foreach ($pdo->query("SELECT name, section FROM categories WHERE section IN ('expense','land_purchase') AND project_id IS NULL ORDER BY sort_order, name") as $c) {
     $catByType[$c['section']][] = $c['name'];
 }
 

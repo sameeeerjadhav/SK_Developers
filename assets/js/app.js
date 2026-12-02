@@ -116,6 +116,8 @@
       html += '<option value="' + escapeHtml(row.id) + '">' + escapeHtml(label) + '</option>';
     });
     target.innerHTML = html;
+    // Let page scripts (e.g. project particulars on Transactions) react to the new options.
+    try { target.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
   }
 
   function loadJson(url) {

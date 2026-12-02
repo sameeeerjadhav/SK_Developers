@@ -60,10 +60,13 @@ CREATE TABLE projects (
 CREATE TABLE categories (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   section ENUM('credit','land_purchase','expense','general') NOT NULL,
+  project_id INT UNSIGNED NULL,
   name VARCHAR(120) NOT NULL,
   slug VARCHAR(80) NOT NULL,
   sort_order SMALLINT NOT NULL DEFAULT 0,
-  UNIQUE KEY uq_section_slug (section, slug)
+  UNIQUE KEY uq_section_slug (section, slug),
+  INDEX idx_categories_project (project_id),
+  CONSTRAINT fk_categories_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE bank_accounts (

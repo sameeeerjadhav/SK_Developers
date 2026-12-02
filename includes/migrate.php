@@ -533,6 +533,18 @@ function ensure_v2_schema(PDO $pdo): void
     // v14: recalculate round_off / remaining from total and payments (fixes bad stored values)
     booking_recalc_all_balances($pdo);
 
+    // v17: project-scoped debit particulars (categories.project_id)
+    $catCols = array_column($pdo->query('SHOW COLUMNS FROM categories')->fetchAll(), 'Field');
+    if (!in_array('project_id', $catCols, true)) {
+        $pdo->exec('ALTER TABLE categories ADD COLUMN project_id INT UNSIGNED NULL AFTER section');
+        try {
+            $pdo->exec('ALTER TABLE categories ADD CONSTRAINT fk_categories_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE');
+        } catch (Throwable $e) {
+            // Constraint may already exist on a partially migrated server.
+        }
+    }
+    ensure_db_index($pdo, 'categories', 'idx_categories_project', 'project_id');
+
   // Query performance indexes (safe to re-check)
     ensure_db_index($pdo, 'transactions', 'idx_txn_bank_account', 'bank_account_id');
     ensure_db_index($pdo, 'transactions', 'idx_txn_company_date', 'company_id, txn_date');
