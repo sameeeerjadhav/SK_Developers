@@ -18,13 +18,20 @@ if (!$project) {
 $credits = section_breakdown($pdo, $id, 'credit');
 $land = section_breakdown($pdo, $id, 'land_purchase');
 $partnerDebits = slug_breakdown($pdo, $id, ['partner_advance_return', 'partner_capital_withdrawal']);
-$debits = array_merge($land, $partnerDebits);
 $expenses = section_breakdown($pdo, $id, 'expense');
+// Any other project-linked debit (e.g. older general customs) still belongs in project Debit/profit.
+$coveredCatIds = array_map(
+    static fn(array $r): int => (int) $r['id'],
+    array_merge($land, $partnerDebits, $expenses)
+);
+$otherDebits = project_remaining_debit_breakdown($pdo, $id, $coveredCatIds);
+$debits = array_merge($land, $partnerDebits, $otherDebits);
 
 $creditTotal = array_sum(array_map(fn($r) => (float)$r['total'], $credits));
 $landTotal = array_sum(array_map(fn($r) => (float)$r['total'], $land));
 $partnerDebitTotal = array_sum(array_map(fn($r) => (float)$r['total'], $partnerDebits));
-$debitTotal = $landTotal + $partnerDebitTotal;
+$otherDebitTotal = array_sum(array_map(fn($r) => (float)$r['total'], $otherDebits));
+$debitTotal = $landTotal + $partnerDebitTotal + $otherDebitTotal;
 $expenseTotal = array_sum(array_map(fn($r) => (float)$r['total'], $expenses));
 $profit = $creditTotal - $debitTotal - $expenseTotal;
 
@@ -138,7 +145,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array(post('export_action', ''),
         ], $landMeta),
         'summary' => [
             ['Credit', $creditTotal, 'money'],
-            ['Debit (land + partner outflows)', $debitTotal, 'money'],
+            ['Debit (land, partner outflows & other)', $debitTotal, 'money'],
             ['Expenses', $expenseTotal, 'money'],
             ['Profit', $profit, 'money'],
         ],
@@ -150,7 +157,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array(post('export_action', ''),
                 'totals' => ['', 'TOTAL', '', '', $creditTotal],
             ],
             [
-                'title' => 'Debit by category (land + partner outflows)',
+                'title' => 'Debit by category (land, partner outflows & other)',
                 'columns' => $catCols,
                 'rows' => $debitRows,
                 'totals' => ['', 'TOTAL', '', '', $debitTotal],
@@ -179,7 +186,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array(post('export_action', ''),
         ],
         'notes' => [
             'System-generated project report. Category tables include every particular (including ₹0). Ledger is the full project history.',
-            'Profit = credit − debit (land + partner advance return / capital withdrawal) − expenses.',
+            'Profit = credit − all non-expense project debits − expenses. Every transaction linked to this project is counted.',
             'Confidential — internal use only.',
         ],
     ]);

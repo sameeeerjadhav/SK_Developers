@@ -299,14 +299,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             redirect('pages/transactions.php?action=add');
         }
 
-        // Only attach partner on partner-related categories
+        // Only attach partner on partner-related categories — those totals live on the Partners page.
         $partnerSlugs = ['partner', 'partner_capital', 'partner_advance', 'partner_capital_withdrawal', 'partner_advance_return'];
-            if ($categoryId !== 0) {
-                // If we created a category as "Other", we already forced partnerId=null above.
-                if (isset($catRow) && !in_array($catRow['slug'], $partnerSlugs, true)) {
-                    $partnerId = null;
-                }
+        if ($categoryId !== 0) {
+            // If we created a category as "Other", we already forced partnerId=null above.
+            if (isset($catRow) && !in_array($catRow['slug'], $partnerSlugs, true)) {
+                $partnerId = null;
             }
+        }
+        if (isset($catRow) && in_array($catRow['slug'], $partnerSlugs, true) && !$partnerId) {
+            flash('error', 'Select a partner for this category so partner totals stay in sync.');
+            if ($editId) {
+                redirect('pages/transactions.php?action=edit&id=' . $editId . (post('from', '') === 'entries' ? '&from=entries' : ''));
+            }
+            redirect('pages/transactions.php?action=add');
+        }
 
         $userId = current_user()['id'] ?? null;
         $txnId = $editId;
@@ -335,10 +342,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
-        if ($partnerId) {
-            sync_partner_invested($pdo, $partnerId);
-            sync_partner_advance($pdo, $partnerId);
-        }
+        // Re-sync both the previous and new partner when the link changes or is cleared.
+        sync_partner_totals(
+            $pdo,
+            (int) ($before['partner_id'] ?? 0),
+            (int) ($partnerId ?? 0)
+        );
 
         if ($projectId) {
             if (post('from', '') === 'entries' || get('from', '') === 'entries') {
@@ -377,10 +386,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $pdo->prepare('DELETE FROM transactions WHERE id = ?')->execute([$delId]);
         audit_log($pdo, 'delete', 'transaction', $delId, 'Deleted transaction #' . $delId);
-        if ($partnerId) {
-            sync_partner_invested($pdo, (int) $partnerId);
-            sync_partner_advance($pdo, (int) $partnerId);
-        }
+        sync_partner_totals($pdo, (int) ($partnerId ?? 0));
         flash('success', 'Transaction deleted.');
         redirect(list_posted_return_url('transactions.php', [], $delType === 'debit' ? 'debit' : 'credit'));
     }
@@ -408,6 +414,8 @@ if ($action === 'add' || $action === 'edit') {
     // so those flows keep investor/customer/asset records attached.
     $creditCats = [];
     $debitGroups = ['land_purchase' => [], 'expense' => [], 'general' => []];
+    $partnerCategoryIds = [];
+    $partnerSlugsForUi = ['partner', 'partner_capital', 'partner_advance', 'partner_capital_withdrawal', 'partner_advance_return'];
     $catGroupStmt = $pdo->query(
         "SELECT id, name, section, slug FROM categories
          WHERE section IN ('credit','land_purchase','expense','general')
@@ -420,13 +428,17 @@ if ($action === 'add' || $action === 'edit') {
         'deposit', 'asset_purchase', 'bank_transfer',
     ];
     foreach ($catGroupStmt->fetchAll() as $c) {
+        $cid = (int) $c['id'];
+        if (in_array($c['slug'], $partnerSlugsForUi, true)) {
+            $partnerCategoryIds[] = $cid;
+        }
         if (in_array($c['slug'], $excludedSlugs, true)) {
             continue;
         }
         if ($c['section'] === 'credit') {
-            $creditCats[] = ['id' => (int) $c['id'], 'name' => $c['name']];
+            $creditCats[] = ['id' => $cid, 'name' => $c['name']];
         } elseif (isset($debitGroups[$c['section']])) {
-            $debitGroups[$c['section']][] = ['id' => (int) $c['id'], 'name' => $c['name']];
+            $debitGroups[$c['section']][] = ['id' => $cid, 'name' => $c['name']];
         }
     }
     $catData = ['credit' => $creditCats, 'debit' => $debitGroups];
@@ -516,10 +528,11 @@ if ($action === 'add' || $action === 'edit') {
           </select>
         </div>
         <div>
-          <label>Partner (for Partner credits)</label>
+          <label id="partner_label">Partner</label>
           <select name="partner_id" id="partner_id">
             <?= partner_options($pdo, $preCompany ?: null, (int) ($txn['partner_id'] ?? 0)) ?>
           </select>
+          <p class="muted" id="partner_hint" style="font-size:0.78rem;margin:0.35rem 0 0;display:none">Required for partner categories so Partner page totals stay correct.</p>
         </div>
         <div class="full">
           <label>Description</label>
@@ -544,8 +557,8 @@ if ($action === 'add' || $action === 'edit') {
           ?>
         </div>
         <div class="full highlight-box">
-          Credit categories increase money in. Land purchase &amp; expense categories are debits.
-          Linking a bank account updates its live balance. Partner field syncs partner invested totals.
+          Saving here updates cash/bank balances, Expenses (expense &amp; land purchase), Project ledgers when a project is linked, and Partner totals when a partner is selected.
+          Investments, Bookings, Deposits, Assets and Transfers stay on their own pages — they need extra fields this form does not collect.
         </div>
         <div class="full form-actions">
           <button class="btn btn-primary" type="submit">Save transaction</button>
@@ -594,11 +607,15 @@ if ($action === 'add' || $action === 'edit') {
       (function () {
         var CATEGORY_DATA = <?= json_encode($catData) ?>;
         var DEBIT_GROUP_LABELS = <?= json_encode($debitGroupLabels) ?>;
+        var PARTNER_CATEGORY_IDS = <?= json_encode($partnerCategoryIds) ?>;
         var preselectId = <?= (int) $selectedCategory ?>;
         var typeEl = document.getElementById('txn_type_select');
         var categoryEl = document.getElementById('txn_category_id');
         var otherGroupEl = document.getElementById('other_name_group');
         var otherInputEl = document.getElementById('other_name');
+        var partnerEl = document.getElementById('partner_id');
+        var partnerHint = document.getElementById('partner_hint');
+        var partnerLabel = document.getElementById('partner_label');
 
         function addOption(parent, opt, selectId, state) {
           var o = document.createElement('option');
@@ -609,6 +626,14 @@ if ($action === 'add' || $action === 'edit') {
             state.matched = true;
           }
           parent.appendChild(o);
+        }
+
+        function syncPartnerRequirement() {
+          if (!partnerEl) return;
+          var needsPartner = PARTNER_CATEGORY_IDS.indexOf(Number(categoryEl.value)) !== -1;
+          partnerEl.required = needsPartner;
+          if (partnerHint) partnerHint.style.display = needsPartner ? '' : 'none';
+          if (partnerLabel) partnerLabel.textContent = needsPartner ? 'Partner (required)' : 'Partner (optional)';
         }
 
         function populateCategories(selectId) {
@@ -647,6 +672,7 @@ if ($action === 'add' || $action === 'edit') {
           if (!state.matched) placeholder.selected = true;
 
           syncOther();
+          syncPartnerRequirement();
         }
 
         function syncOther() {
@@ -658,8 +684,9 @@ if ($action === 'add' || $action === 'edit') {
 
         typeEl.addEventListener('change', function () { populateCategories(null); });
         populateCategories(preselectId);
-        categoryEl.addEventListener('change', syncOther);
+        categoryEl.addEventListener('change', function () { syncOther(); syncPartnerRequirement(); });
         syncOther();
+        syncPartnerRequirement();
 
         // Add bank account modal
         var modal = document.getElementById('addBankModalTxn');

@@ -1597,3 +1597,44 @@ function sync_partner_advance(PDO $pdo, int $partnerId): void
     $upd = $pdo->prepare('UPDATE partners SET advance_amount = ? WHERE id = ?');
     $upd->execute([$total, $partnerId]);
 }
+
+/** Recompute invested + advance totals for each distinct partner id (skips null/0). */
+function sync_partner_totals(PDO $pdo, int ...$partnerIds): void
+{
+    $seen = [];
+    foreach ($partnerIds as $partnerId) {
+        if ($partnerId <= 0 || isset($seen[$partnerId])) {
+            continue;
+        }
+        $seen[$partnerId] = true;
+        sync_partner_invested($pdo, $partnerId);
+        sync_partner_advance($pdo, $partnerId);
+    }
+}
+
+/**
+ * Debit categories used on a project that are not already covered by the land / expense /
+ * partner-outflow ledgers — so every project-linked debit still rolls into project totals.
+ */
+function project_remaining_debit_breakdown(PDO $pdo, int $projectId, array $excludeCategoryIds): array
+{
+    $excludeCategoryIds = array_values(array_unique(array_filter(array_map('intval', $excludeCategoryIds))));
+    $sql = 'SELECT c.id, c.name, c.slug, c.sort_order,
+                COALESCE(SUM(t.amount),0) AS total,
+                COALESCE(SUM(CASE WHEN t.bank_account_id IS NULL THEN t.amount ELSE 0 END),0) AS cash_total,
+                COALESCE(SUM(CASE WHEN t.bank_account_id IS NOT NULL THEN t.amount ELSE 0 END),0) AS bank_total
+         FROM transactions t
+         JOIN categories c ON c.id = t.category_id
+         WHERE t.project_id = ? AND t.txn_type = \'debit\'';
+    $params = [$projectId];
+    if ($excludeCategoryIds) {
+        $sql .= ' AND c.id NOT IN (' . implode(',', array_fill(0, count($excludeCategoryIds), '?')) . ')';
+        foreach ($excludeCategoryIds as $cid) {
+            $params[] = $cid;
+        }
+    }
+    $sql .= ' GROUP BY c.id, c.name, c.slug, c.sort_order HAVING total <> 0 ORDER BY c.sort_order, c.name';
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
